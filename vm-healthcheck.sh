@@ -4,7 +4,7 @@
 # Funziona su Debian/Ubuntu, RHEL/Rocky/Alma/Fedora, openSUSE, Arch, Alpine. Richiede solo bash >= 4 e coreutils.
 # Uso: sudo ./vm-healthcheck.sh [opzioni]   (vedi --help). Uscita: 0 verde, 1 giallo, 2 rosso, 3 errore.
 
-VERSION="1.0.0"
+VERSION="1.0.1"
 OUT_DIR=""; CLIENTE=""; TECNICO="${SUDO_USER:-${USER:-}}"; QUIET=0; JSON_ONLY=0; NO_COLOR=0
 SERVE=0; SERVE_PORT=8080; SERVE_BIND="127.0.0.1"; NO_NET=0
 DISK_WARN=80; DISK_CRIT=90; CERT_WARN_DAYS=30; CERT_CRIT_DAYS=7; EXTRA_CERTS=()
@@ -268,7 +268,9 @@ check_aggiornamenti() {
             if [ "$NO_NET" -eq 1 ]; then add "$c" "Aggiornamenti in attesa" NA "Controllo saltato (--no-net)."; return 0; fi
             list="$(tmo 120 "$PKG" -q check-update 2>/dev/null | awk 'NF==3 && $1 !~ /^(Obsoleting|Last|Security:)/ {print $1, $2}')"
             n="$(echo "$list" | grep -c .)"
-            sec="$(tmo 120 "$PKG" -q updateinfo list --security 2>/dev/null | grep -c .)"
+            # updateinfo elenca gli avvisi (piu' di uno per pacchetto): conto i pacchetti distinti
+            sec="$(tmo 120 "$PKG" -q updateinfo list --security 2>/dev/null | awk 'NF>=3 {print $NF}' | sort -u | grep -c .)"
+            [ "${sec:-0}" -gt "${n:-0}" ] && sec="$n"
             if rpm -q dnf-automatic >/dev/null 2>&1 || rpm -q yum-cron >/dev/null 2>&1; then add "$c" "Aggiornamenti automatici" OK "dnf-automatic / yum-cron installato."; else add "$c" "Aggiornamenti automatici" INFO "dnf-automatic non installato"; fi
             ;;
         zypper)
