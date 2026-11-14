@@ -4,7 +4,7 @@
 # Funziona su Debian/Ubuntu, RHEL/Rocky/Alma/Fedora, openSUSE, Arch, Alpine. Richiede solo bash >= 4 e coreutils.
 # Uso: sudo ./vm-healthcheck.sh [opzioni]   (vedi --help). Uscita: 0 verde, 1 giallo, 2 rosso, 3 errore.
 
-VERSION="1.0.1"
+VERSION="1.0.2"
 OUT_DIR=""; CLIENTE=""; TECNICO="${SUDO_USER:-${USER:-}}"; QUIET=0; JSON_ONLY=0; NO_COLOR=0
 SERVE=0; SERVE_PORT=8080; SERVE_BIND="127.0.0.1"; NO_NET=0
 DISK_WARN=80; DISK_CRIT=90; CERT_WARN_DAYS=30; CERT_CRIT_DAYS=7; EXTRA_CERTS=()
@@ -300,7 +300,7 @@ check_sicurezza() {
     if have sshd || [ -f /etc/ssh/sshd_config ]; then
         local cfg="" prl="" pwa=""
         if [ "$IS_ROOT" -eq 1 ] && have sshd; then cfg="$(tmo 10 sshd -T 2>/dev/null)"; fi
-        if [ -n "$cfg" ]; then prl="$(echo "$cfg" | awk '$1=="permitrootlogin" {print $2}')"; pwa="$(echo "$cfg" | awk '$1=="passwordauthentication" {print $2}')"
+        if [ -n "$cfg" ]; then prl="$(echo "$cfg" | awk 'tolower($1)=="permitrootlogin" {print tolower($2); exit}')"; pwa="$(echo "$cfg" | awk 'tolower($1)=="passwordauthentication" {print tolower($2); exit}')"
         else
             prl="$(cat /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null | awk 'tolower($1)=="permitrootlogin" {v=$2} END{print tolower(v)}')"
             pwa="$(cat /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null | awk 'tolower($1)=="passwordauthentication" {v=$2} END{print tolower(v)}')"
