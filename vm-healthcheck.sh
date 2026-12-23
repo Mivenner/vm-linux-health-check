@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # VM Linux Health Check - diagnostica rapida di un server/PC Linux con report a semaforo.
-# (c) vm technology. Sola lettura: non modifica nulla sul sistema.
-# Funziona su Debian/Ubuntu, RHEL/Rocky/Alma/Fedora, openSUSE, Arch, Alpine. Richiede solo bash >= 4 e coreutils.
+# (c) 2026 vm technology. Licenza MIT (vedi LICENSE). Sola lettura: non modifica nulla sul sistema.
+# Funziona su Debian/Ubuntu, RHEL/Rocky/Alma/Fedora, openSUSE, Arch, Alpine. Richiede bash >= 4; coreutils (date GNU) e' consigliato per il controllo certificati.
 # Uso: sudo ./vm-healthcheck.sh [opzioni]   (vedi --help). Uscita: 0 verde, 1 giallo, 2 rosso, 3 errore.
 
-VERSION="1.0.2"
+VERSION="1.0.3"
 OUT_DIR=""; CLIENTE=""; TECNICO="${SUDO_USER:-${USER:-}}"; QUIET=0; JSON_ONLY=0; NO_COLOR=0
 SERVE=0; SERVE_PORT=8080; SERVE_BIND="127.0.0.1"; NO_NET=0
 DISK_WARN=80; DISK_CRIT=90; CERT_WARN_DAYS=30; CERT_CRIT_DAYS=7; EXTRA_CERTS=()
@@ -33,18 +33,32 @@ Codice di uscita: 0 = verde, 1 = giallo (avvisi), 2 = rosso (critici), 3 = error
 EOF
 }
 
+# Le opzioni con valore devono averne uno: senza controllo, un'opzione in ultima
+# posizione farebbe avanzare il parsing oltre la fine e il ciclo non terminerebbe.
+richiede_valore() { # richiede_valore OPZIONE NUMERO_ARGOMENTI_RESTANTI VALORE
+    if [ "$2" -lt 2 ] || [[ "${3:-}" == -* ]]; then
+        echo "Errore: l'opzione $1 richiede un valore (usa --help)." >&2
+        exit 3
+    fi
+}
+
 while [ $# -gt 0 ]; do
     case "$1" in
-        -o|--out) OUT_DIR="$2"; shift 2 ;;
-        -c|--cliente) CLIENTE="$2"; shift 2 ;;
-        -t|--tecnico) TECNICO="$2"; shift 2 ;;
-        --cert) EXTRA_CERTS+=("$2"); shift 2 ;;
+        -o|--out) richiede_valore "$1" "$#" "${2:-}"; OUT_DIR="$2"; shift 2 ;;
+        -c|--cliente) richiede_valore "$1" "$#" "${2:-}"; CLIENTE="$2"; shift 2 ;;
+        -t|--tecnico) richiede_valore "$1" "$#" "${2:-}"; TECNICO="$2"; shift 2 ;;
+        --cert) richiede_valore "$1" "$#" "${2:-}"; EXTRA_CERTS+=("$2"); shift 2 ;;
         --no-net) NO_NET=1; shift ;;
         --json) JSON_ONLY=1; QUIET=1; shift ;;
         -q|--quiet) QUIET=1; shift ;;
         --no-color) NO_COLOR=1; shift ;;
-        --serve) SERVE=1; if [[ "${2:-}" =~ ^[0-9]+$ ]]; then SERVE_PORT="$2"; shift; fi; shift ;;
-        --bind) SERVE_BIND="$2"; shift 2 ;;
+        --serve) SERVE=1
+            if [ $# -ge 2 ] && [[ "$2" != -* ]]; then
+                if [[ "$2" =~ ^[0-9]+$ ]] && [ "$2" -ge 1 ] && [ "$2" -le 65535 ]; then SERVE_PORT="$2"; shift
+                else echo "Errore: porta --serve non valida: $2 (serve un numero da 1 a 65535)." >&2; exit 3; fi
+            fi
+            shift ;;
+        --bind) richiede_valore "$1" "$#" "${2:-}"; SERVE_BIND="$2"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         --version) echo "$VERSION"; exit 0 ;;
         *) echo "Opzione sconosciuta: $1 (usa --help)" >&2; exit 3 ;;
@@ -153,16 +167,24 @@ check_risorse() {
     else add "$c" "Swap" INFO "Nessuna area di swap configurata."; fi
     # OOM
     if [ "$HAS_SYSTEMD" -eq 1 ] && have journalctl; then
-        local oom; oom="$(tmo 15 journalctl -k --since '-7 days' --no-pager 2>/dev/null | grep -ciE 'out of memory|oom-kill|killed process')"
-        if [ "${oom:-0}" -gt 0 ]; then add "$c" "Processi terminati per memoria (7 giorni)" WARN "$oom eventi OOM nel log del kernel" "" "Un processo e' stato ucciso per mancanza di memoria: journalctl -k | grep -i oom"; fi
+        local oom_out oom_rc oom
+        oom_out="$(tmo 15 journalctl -k --since '-7 days' --no-pager 2>/dev/null)"; oom_rc=$?
+        if [ "$oom_rc" -ne 0 ]; then add "$c" "Processi terminati per memoria (7 giorni)" NA "Log del kernel non leggibile (journalctl ha restituito errore $oom_rc)."
+        else
+            oom="$(printf '%s
+' "$oom_out" | grep -ciE 'out of memory|oom-kill|killed process')"
+            if [ "${oom:-0}" -gt 0 ]; then add "$c" "Processi terminati per memoria (7 giorni)" WARN "$oom eventi OOM nel log del kernel" "" "Un processo e' stato ucciso per mancanza di memoria: journalctl -k | grep -i oom"; fi
+        fi
     fi
 }
 
 check_dischi() {
     local c="Dischi" line fs size used avail pct mp
     # mount in sola lettura: se e' voluto (fstab con "ro", immagini, snap) non e' un problema e non conta lo spazio
-    local ro_all; ro_all="$(awk '$4 ~ /(^|,)ro(,|$)/ {print $2}' /proc/mounts 2>/dev/null)"
+    local ro_all df_out df_rc n_fs=0; ro_all="$(awk '$4 ~ /(^|,)ro(,|$)/ {print $2}' /proc/mounts 2>/dev/null)"
     is_ro() { echo "$ro_all" | grep -qxF "$1"; }
+    df_out="$(df -P -k -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs -x iso9660 2>/dev/null)"; df_rc=$?
+    if [ "$df_rc" -ne 0 ] || [ -z "$df_out" ]; then add "$c" "Spazio su disco" NA "Elenco dei file system non leggibile (df ha restituito errore $df_rc)."; else
     while read -r fs size used avail pct mp; do
         [ -z "$mp" ] && continue
         is_ro "$mp" && continue
@@ -170,8 +192,12 @@ check_dischi() {
         local st=OK act=""
         if [ "$pct" -ge "$DISK_CRIT" ]; then st=CRIT; act="Liberare spazio subito (log, cache pacchetti, vecchi kernel, du -xh $mp | sort -h | tail)."
         elif [ "$pct" -ge "$DISK_WARN" ]; then st=WARN; act="Spazio in esaurimento: fare pulizia o ampliare il volume."; fi
+        n_fs=$((n_fs+1))
         add "$c" "Spazio su $mp" "$st" "${pct}% usato - $(human $((avail*1024))) liberi su $(human $((size*1024)))" "$fs" "$act"
-    done < <(df -P -k -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs -x iso9660 2>/dev/null | awk 'NR>1 && $1 !~ /^(none|shm|udev|run)$/ {print $1, $2, $3, $4, $5, $6}')
+    done < <(printf '%s
+' "$df_out" | awk 'NR>1 && $1 !~ /^(none|shm|udev|run)$/ {print $1, $2, $3, $4, $5, $6}')
+    [ "$n_fs" -eq 0 ] && add "$c" "Spazio su disco" NA "Nessun file system locale verificabile nell'elenco di df."
+    fi
     # inode
     while read -r fs _ _ _ pct mp; do
         pct="${pct%\%}"; [[ "$pct" =~ ^[0-9]+$ ]] || continue
@@ -229,7 +255,8 @@ check_dischi() {
         det="settori riallocati: ${realloc:-n/d}, in attesa: ${pend:-n/d}, usura SSD: ${wear:-n/d}%, temperatura: ${temp:-n/d} C"
         if echo "$h" | grep -qiE 'FAIL|BAD'; then add "$c" "Disco /dev/$dev" CRIT "SMART segnala guasto: $h" "$det" "Backup immediato e sostituzione del disco."
         elif [ "${pend:-0}" -gt 0 ] 2>/dev/null || [ "${realloc:-0}" -gt 10 ] 2>/dev/null || [ "${wear:-0}" -ge 90 ] 2>/dev/null; then add "$c" "Disco /dev/$dev" WARN "SMART ${h:-ok} ma con segnali di usura" "$det" "Pianificare la sostituzione e verificare i backup."
-        else add "$c" "Disco /dev/$dev" OK "SMART: ${h:-ok}" "$det"; fi
+        elif echo "$h" | grep -qiE 'PASSED|^OK$'; then add "$c" "Disco /dev/$dev" OK "SMART: $h" "$det"
+        else add "$c" "Disco /dev/$dev" NA "Stato SMART non verificabile: smartctl non ha riportato un esito riconoscibile" "$det" "Verificare manualmente con: smartctl -H /dev/$dev"; fi
     done
     [ "$found" -eq 0 ] && add "$c" "Salute dischi (SMART)" NA "Nessun disco con SMART leggibile (macchina virtuale o controller RAID)."
     return 0
@@ -238,26 +265,44 @@ check_dischi() {
 check_servizi() {
     local c="Servizi"
     if [ "$HAS_SYSTEMD" -eq 0 ]; then add "$c" "Servizi" NA "systemd non in uso su questo sistema (controllo non disponibile)."; return 0; fi
-    local failed n
-    failed="$(tmo 15 systemctl --failed --no-legend --plain --no-pager 2>/dev/null | awk '{print $1}')"
-    n="$(echo "$failed" | grep -c . )"
-    if [ "$n" -gt 0 ]; then add "$c" "Unita' systemd fallite" "$([ "$n" -gt 3 ] && echo CRIT || echo WARN)" "$n unita' in stato failed" "$(echo "$failed" | first_lines 15)" "Vedere il motivo con: systemctl status NOME; journalctl -u NOME -b"
-    else add "$c" "Unita' systemd fallite" OK "Nessuna unita' in errore."; fi
-    local state; state="$(systemctl is-system-running 2>/dev/null)"
-    add "$c" "Stato generale systemd" "$([ "$state" = "running" ] && echo OK || echo INFO)" "${state:-sconosciuto}"
+    local failed_raw failed_rc failed n
+    failed_raw="$(tmo 15 systemctl --failed --no-legend --plain --no-pager 2>/dev/null)"; failed_rc=$?
+    if [ "$failed_rc" -ne 0 ]; then
+        add "$c" "Unita' systemd fallite" NA "Elenco non leggibile (systemctl ha restituito errore $failed_rc)."
+    else
+        failed="$(printf '%s
+' "$failed_raw" | awk 'NF {print $1}')"
+        n="$(printf '%s
+' "$failed" | grep -c .)"
+        if [ "$n" -gt 0 ]; then add "$c" "Unita' systemd fallite" "$([ "$n" -gt 3 ] && echo CRIT || echo WARN)" "$n unita' in stato failed" "$(echo "$failed" | first_lines 15)" "Vedere il motivo con: systemctl status NOME; journalctl -u NOME -b"
+        else add "$c" "Unita' systemd fallite" OK "Nessuna unita' in errore."; fi
+    fi
+    local state state_rc; state="$(systemctl is-system-running 2>/dev/null)"; state_rc=$?
+    if [ -z "$state" ]; then add "$c" "Stato generale systemd" NA "Stato non leggibile (systemctl ha restituito errore $state_rc)."
+    else add "$c" "Stato generale systemd" "$([ "$state" = "running" ] && echo OK || echo INFO)" "$state"; fi
     # errori nel log dall'ultimo avvio
     if have journalctl; then
-        local errs; errs="$(tmo 20 journalctl -p 3 -b --no-pager -q 2>/dev/null | wc -l)"
-        if [ "${errs:-0}" -gt 200 ]; then add "$c" "Errori nel log dall'ultimo avvio" WARN "$errs righe di livello errore o superiore" "$(tmo 20 journalctl -p 3 -b --no-pager -q 2>/dev/null | awk '{ $1=$2=$3=""; print }' | sed 's/^ *//' | cut -c1-120 | sort | uniq -c | sort -rn | first_lines 6)" "Guardare i messaggi ricorrenti: journalctl -p 3 -b"
-        else add "$c" "Errori nel log dall'ultimo avvio" "$([ "${errs:-0}" -gt 0 ] && echo INFO || echo OK)" "${errs:-0} righe di livello errore o superiore"; fi
+        local log_out log_rc errs
+        log_out="$(tmo 20 journalctl -p 3 -b --no-pager -q 2>/dev/null)"; log_rc=$?
+        if [ "$log_rc" -ne 0 ]; then add "$c" "Errori nel log dall'ultimo avvio" NA "Log non leggibile (journalctl ha restituito errore $log_rc)."
+        else
+            errs="$(printf '%s
+' "$log_out" | grep -c .)"
+            if [ "$errs" -gt 200 ]; then add "$c" "Errori nel log dall'ultimo avvio" WARN "$errs righe di livello errore o superiore" "$(printf '%s
+' "$log_out" | awk '{ $1=$2=$3=""; print }' | sed 's/^ *//' | cut -c1-120 | sort | uniq -c | sort -rn | first_lines 6)" "Guardare i messaggi ricorrenti: journalctl -p 3 -b"
+            else add "$c" "Errori nel log dall'ultimo avvio" "$([ "$errs" -gt 0 ] && echo INFO || echo OK)" "$errs righe di livello errore o superiore"; fi
+        fi
     fi
 }
 
 check_aggiornamenti() {
-    local c="Aggiornamenti" n=0 sec=0 list="" st=OK
+    local c="Aggiornamenti" n=0 sec=0 list="" st=OK raw="" rc=0
     case "$PKG" in
         apt)
-            list="$(tmo 60 apt-get -s -o Debug::NoLocking=true upgrade 2>/dev/null | awk '/^Inst / {print $2, ($0 ~ /[Ss]ecurity/ ? "(sicurezza)" : "")}')"
+            raw="$(tmo 60 apt-get -s -o Debug::NoLocking=true upgrade 2>/dev/null)"; rc=$?
+            if [ "$rc" -ne 0 ]; then add "$c" "Aggiornamenti in attesa" NA "Elenco non verificabile (apt-get ha restituito errore $rc)."; return 0; fi
+            list="$(printf '%s
+' "$raw" | awk '/^Inst / {print $2, ($0 ~ /[Ss]ecurity/ ? "(sicurezza)" : "")}')"
             n="$(echo "$list" | grep -c .)"; sec="$(echo "$list" | grep -c 'sicurezza')"
             local stamp age
             stamp="$(stat -c %Y /var/lib/apt/periodic/update-success-stamp 2>/dev/null || stat -c %Y /var/lib/apt/lists 2>/dev/null)"
@@ -266,24 +311,51 @@ check_aggiornamenti() {
             ;;
         dnf|yum)
             if [ "$NO_NET" -eq 1 ]; then add "$c" "Aggiornamenti in attesa" NA "Controllo saltato (--no-net)."; return 0; fi
-            list="$(tmo 120 "$PKG" -q check-update 2>/dev/null | awk 'NF==3 && $1 !~ /^(Obsoleting|Last|Security:)/ {print $1, $2}')"
+            raw="$(tmo 120 "$PKG" -q check-update 2>/dev/null)"; rc=$?
+            # dnf/yum: 0 = nessun aggiornamento, 100 = aggiornamenti disponibili
+            if [ "$rc" -ne 0 ] && [ "$rc" -ne 100 ]; then add "$c" "Aggiornamenti in attesa" NA "Elenco non verificabile ($PKG ha restituito errore $rc)."; return 0; fi
+            list="$(printf '%s
+' "$raw" | awk 'NF==3 && $1 !~ /^(Obsoleting|Last|Security:)/ {print $1, $2}')"
             n="$(echo "$list" | grep -c .)"
             # updateinfo elenca gli avvisi (piu' di uno per pacchetto): conto i pacchetti distinti
-            sec="$(tmo 120 "$PKG" -q updateinfo list --security 2>/dev/null | awk 'NF>=3 {print $NF}' | sort -u | grep -c .)"
+            raw="$(tmo 120 "$PKG" -q updateinfo list --security 2>/dev/null)"; rc=$?
+            if [ "$rc" -ne 0 ]; then add "$c" "Aggiornamenti di sicurezza" NA "Conteggio non verificabile ($PKG updateinfo ha restituito errore $rc)."; sec=0
+            else sec="$(printf '%s
+' "$raw" | awk 'NF>=3 {print $NF}' | sort -u | grep -c .)"; fi
             [ "${sec:-0}" -gt "${n:-0}" ] && sec="$n"
             if rpm -q dnf-automatic >/dev/null 2>&1 || rpm -q yum-cron >/dev/null 2>&1; then add "$c" "Aggiornamenti automatici" OK "dnf-automatic / yum-cron installato."; else add "$c" "Aggiornamenti automatici" INFO "dnf-automatic non installato"; fi
             ;;
         zypper)
             if [ "$NO_NET" -eq 1 ]; then add "$c" "Aggiornamenti in attesa" NA "Controllo saltato (--no-net)."; return 0; fi
-            list="$(tmo 120 zypper -n -q list-updates 2>/dev/null | awk -F'|' 'NR>2 && NF>4 {gsub(/ /,"",$3); print $3}')"
-            n="$(echo "$list" | grep -c .)"; sec="$(tmo 120 zypper -n -q list-patches --category security 2>/dev/null | grep -c '| security')"
+            raw="$(tmo 120 zypper -n -q list-updates 2>/dev/null)"; rc=$?
+            if [ "$rc" -ne 0 ]; then add "$c" "Aggiornamenti in attesa" NA "Elenco non verificabile (zypper ha restituito errore $rc)."; return 0; fi
+            list="$(printf '%s
+' "$raw" | awk -F'|' 'NR>2 && NF>4 {gsub(/ /,"",$3); print $3}')"
+            n="$(echo "$list" | grep -c .)"
+            raw="$(tmo 120 zypper -n -q list-patches --category security 2>/dev/null)"; rc=$?
+            if [ "$rc" -ne 0 ]; then add "$c" "Aggiornamenti di sicurezza" NA "Conteggio non verificabile (zypper ha restituito errore $rc)."; sec=0
+            else sec="$(printf '%s
+' "$raw" | grep -c '| security')"; fi
             ;;
         pacman)
-            if have checkupdates && [ "$NO_NET" -eq 0 ]; then list="$(tmo 120 checkupdates 2>/dev/null | awk '{print $1}')"; else list="$(pacman -Qu 2>/dev/null | awk '{print $1}')"; fi
+            if have checkupdates && [ "$NO_NET" -eq 0 ]; then
+                raw="$(tmo 120 checkupdates 2>/dev/null)"; rc=$?
+                # checkupdates: 0 = aggiornamenti, 2 = nessuno
+                if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ]; then add "$c" "Aggiornamenti in attesa" NA "Elenco non verificabile (checkupdates ha restituito errore $rc)."; return 0; fi
+            else
+                raw="$(pacman -Qu 2>/dev/null)"; rc=$?
+                # pacman -Qu: 1 = nessun aggiornamento
+                if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then add "$c" "Aggiornamenti in attesa" NA "Elenco non verificabile (pacman ha restituito errore $rc)."; return 0; fi
+            fi
+            list="$(printf '%s
+' "$raw" | awk 'NF {print $1}')"
             n="$(echo "$list" | grep -c .)"; sec=0
             ;;
         apk)
-            list="$(tmo 60 apk version -l '<' 2>/dev/null | awk 'NR>1 {print $1}')"
+            raw="$(tmo 60 apk version -l '<' 2>/dev/null)"; rc=$?
+            if [ "$rc" -ne 0 ]; then add "$c" "Aggiornamenti in attesa" NA "Elenco non verificabile (apk ha restituito errore $rc)."; return 0; fi
+            list="$(printf '%s
+' "$raw" | awk 'NR>1 {print $1}')"
             n="$(echo "$list" | grep -c .)"; sec=0
             ;;
         *) add "$c" "Aggiornamenti in attesa" NA "Gestore pacchetti non riconosciuto."; return 0 ;;
@@ -354,21 +426,65 @@ check_rete() {
         if [ -n "$gw" ] && have ping; then
             if tmo 6 ping -c 2 -W 2 "$gw" >/dev/null 2>&1; then add "$c" "Gateway $gw" OK "Raggiungibile."; else add "$c" "Gateway $gw" WARN "Non risponde al ping (puo' essere filtrato)."; fi
         fi
-        local dns_ok=0
-        if have getent && tmo 8 getent hosts debian.org >/dev/null 2>&1; then dns_ok=1; fi
-        if [ "$dns_ok" -eq 1 ]; then add "$c" "Risoluzione DNS" OK "Funzionante."; else add "$c" "Risoluzione DNS" CRIT "Non riesce a risolvere i nomi" "$(grep -E '^nameserver' /etc/resolv.conf 2>/dev/null | tr '\n' ' ')" "Controllare /etc/resolv.conf e la raggiungibilita' dei server DNS."; fi
+        # Un nome esterno irraggiungibile non e' per forza un guasto: in una rete
+        # senza Internet la risoluzione locale puo' funzionare benissimo. Critico
+        # solo se non si risolve nemmeno un nome locale.
+        if ! have getent; then
+            add "$c" "Risoluzione DNS" NA "getent non disponibile: risoluzione non verificabile."
+        elif tmo 8 getent hosts debian.org >/dev/null 2>&1; then
+            add "$c" "Risoluzione DNS" OK "Funzionante (nomi esterni inclusi)."
+        else
+            local dns_local=0 dns_ns; dns_ns="$(grep -E '^nameserver' /etc/resolv.conf 2>/dev/null | tr '\n' ' ')"
+            local nome_local; nome_local="$(hostname 2>/dev/null)"
+            if tmo 5 getent hosts localhost >/dev/null 2>&1; then dns_local=1
+            elif [ -n "$nome_local" ] && tmo 5 getent hosts "$nome_local" >/dev/null 2>&1; then dns_local=1
+            elif [ -n "$gw" ] && tmo 5 getent hosts "$gw" >/dev/null 2>&1; then dns_local=1; fi
+            if [ "$dns_local" -eq 1 ]; then
+                add "$c" "Risoluzione DNS" WARN "Internet non raggiungibile o DNS esterno non risponde (la risoluzione locale funziona)" "$dns_ns" "Se la rete e' volutamente senza Internet si puo' ignorare (o usare --no-net); altrimenti controllare gateway e server DNS."
+            else
+                add "$c" "Risoluzione DNS" CRIT "Non riesce a risolvere i nomi (nemmeno quelli locali)" "$dns_ns" "Controllare /etc/resolv.conf e la raggiungibilita' dei server DNS."
+            fi
+        fi
     fi
     # porte in ascolto raggiungibili dall'esterno
     if have ss; then
-        local ports n
-        ports="$(ss -H -tuln 2>/dev/null | awk '{print $1, $5}' | grep -vE ' (127\.|\[::1\]|localhost)' | awk '{n=split($2,a,":"); print $1"/"a[n]}' | sort -u -t/ -k2,2n | tr '\n' ' ')"
-        n="$(echo "$ports" | wc -w)"
-        add "$c" "Porte in ascolto verso la rete" INFO "$n porte: ${ports:-nessuna}" "" "$([ "$n" -gt 15 ] && echo "Molte porte esposte: chiudere i servizi non necessari.")"
+        local ports_raw ports_rc ports n
+        ports_raw="$(ss -H -tuln 2>/dev/null)"; ports_rc=$?
+        if [ "$ports_rc" -ne 0 ]; then
+            add "$c" "Porte in ascolto verso la rete" NA "Elenco non leggibile (ss ha restituito errore $ports_rc)."
+        else
+            ports="$(printf '%s
+' "$ports_raw" | awk 'NF >= 5 {print $1, $5}' | grep -vE ' (127\.|\[::1\]|localhost)' | awk '{n=split($2,a,":"); print $1"/"a[n]}' | sort -u -t/ -k2,2n | tr '\n' ' ')"
+            n="$(echo "$ports" | wc -w)"
+            add "$c" "Porte in ascolto verso la rete" INFO "$n porte: ${ports:-nessuna}" "" "$([ "$n" -gt 15 ] && echo "Molte porte esposte: chiudere i servizi non necessari.")"
+        fi
     fi
 }
 
+# Converte la data di scadenza openssl ("Jan  1 00:00:00 2030 GMT") in epoch.
+# Prova la sintassi GNU; in ripiego ricostruisce una data ISO, accettata anche
+# dalla date di BusyBox. Restituisce vuoto se non riesce (es. Alpine senza
+# coreutils): in quel caso la scadenza va segnalata come non verificabile,
+# non come un falso critico a 0 giorni.
+cert_end_epoch() {
+    local end="$1" ts="" mese giorno ora anno mm
+    ts="$(date -d "$end" +%s 2>/dev/null)"
+    if [[ "$ts" =~ ^[0-9]+$ ]]; then echo "$ts"; return 0; fi
+    read -r mese giorno ora anno _ <<< "$end"
+    case "$mese" in
+        Jan) mm=01;; Feb) mm=02;; Mar) mm=03;; Apr) mm=04;; May) mm=05;; Jun) mm=06;;
+        Jul) mm=07;; Aug) mm=08;; Sep) mm=09;; Oct) mm=10;; Nov) mm=11;; Dec) mm=12;;
+        *) return 1 ;;
+    esac
+    [[ "$giorno" =~ ^[0-9]+$ && "$anno" =~ ^[0-9]+$ ]] || return 1
+    giorno="$(printf '%02d' "$((10#$giorno))")"
+    ts="$(date -u -d "$anno-$mm-$giorno $ora" +%s 2>/dev/null)"
+    if [[ "$ts" =~ ^[0-9]+$ ]]; then echo "$ts"; return 0; fi
+    return 1
+}
+
 check_certificati() {
-    local c="Certificati" f files=() now end days subj
+    local c="Certificati" f files=() now end end_ts days subj nome
     have openssl || return 0
     for f in /etc/letsencrypt/live/*/cert.pem; do [ -r "$f" ] && files+=("$f"); done
     for f in "${EXTRA_CERTS[@]}"; do files+=("$f"); done
@@ -378,12 +494,18 @@ check_certificati() {
         if [ ! -r "$f" ]; then add "$c" "$f" NA "File non leggibile."; continue; fi
         end="$(openssl x509 -enddate -noout -in "$f" 2>/dev/null | cut -d= -f2)"
         [ -z "$end" ] && { add "$c" "$f" NA "Non e' un certificato X.509 valido."; continue; }
-        days=$(( ($(date -d "$end" +%s 2>/dev/null || echo "$now") - now) / 86400 ))
+        nome="$(basename "$(dirname "$f")")/$(basename "$f")"
         subj="$(openssl x509 -subject -noout -in "$f" 2>/dev/null | sed 's/^subject= *//')"
-        if [ "$days" -lt 0 ]; then add "$c" "$(basename "$(dirname "$f")")/$(basename "$f")" CRIT "SCADUTO da $(( -days )) giorni" "$subj" "Rinnovare subito il certificato."
-        elif [ "$days" -le "$CERT_CRIT_DAYS" ]; then add "$c" "$(basename "$(dirname "$f")")/$(basename "$f")" CRIT "Scade tra $days giorni" "$subj" "Rinnovare subito (certbot renew)."
-        elif [ "$days" -le "$CERT_WARN_DAYS" ]; then add "$c" "$(basename "$(dirname "$f")")/$(basename "$f")" WARN "Scade tra $days giorni" "$subj" "Verificare che il rinnovo automatico funzioni."
-        else add "$c" "$(basename "$(dirname "$f")")/$(basename "$f")" OK "Valido per altri $days giorni" "$subj"; fi
+        end_ts="$(cert_end_epoch "$end")"
+        if [ -z "$end_ts" ]; then
+            add "$c" "$nome" NA "Scadenza non verificabile: impossibile interpretare la data di scadenza" "$subj - scadenza dichiarata: $end" "Installare coreutils (date GNU) per abilitare il controllo, oppure verificare con: openssl x509 -enddate -noout -in $f"
+            continue
+        fi
+        days=$(( (end_ts - now) / 86400 ))
+        if [ "$days" -lt 0 ]; then add "$c" "$nome" CRIT "SCADUTO da $(( -days )) giorni" "$subj" "Rinnovare subito il certificato."
+        elif [ "$days" -le "$CERT_CRIT_DAYS" ]; then add "$c" "$nome" CRIT "Scade tra $days giorni" "$subj" "Rinnovare subito (certbot renew)."
+        elif [ "$days" -le "$CERT_WARN_DAYS" ]; then add "$c" "$nome" WARN "Scade tra $days giorni" "$subj" "Verificare che il rinnovo automatico funzioni."
+        else add "$c" "$nome" OK "Valido per altri $days giorni" "$subj"; fi
     done
 }
 
@@ -471,6 +593,29 @@ if [ "$SERVE" -eq 1 ]; then
     if [ -z "$PY" ]; then echo "Per --serve serve python3 (non trovato). Il report resta in $OUT_DIR." >&2; exit "$EXIT"; fi
     echo; echo "Report disponibile su http://${SERVE_BIND}:${SERVE_PORT}/  (Ctrl+C per terminare)"
     [ "$SERVE_BIND" != "127.0.0.1" ] && echo "ATTENZIONE: il report e' visibile a chiunque raggiunga questo indirizzo e contiene dettagli sul sistema."
-    cd "$OUT_DIR" && exec "$PY" -m http.server "$SERVE_PORT" --bind "$SERVE_BIND"
+    # Pubblica solo index.html: niente elenco cartella, JSON o report storici.
+    exec "$PY" - "$SERVE_BIND" "$SERVE_PORT" "$OUT_DIR/index.html" <<'PYEOF'
+import sys
+try:
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+except ImportError:
+    from BaseHTTPServer import BaseHTTPRequestHandler, HTTPServer
+bind, port, report = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path not in ("/", "/index.html"):
+            self.send_response(404); self.end_headers(); return
+        try:
+            with open(report, "rb") as f: data = f.read()
+        except IOError:
+            self.send_response(404); self.end_headers(); return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers(); self.wfile.write(data)
+    def log_message(self, *args): pass
+HTTPServer((bind, port), Handler).serve_forever()
+PYEOF
 fi
 exit "$EXIT"

@@ -1,0 +1,5 @@
+# Report generati da vm-healthcheck.sh
+healthcheck/
+healthcheck_*.html
+healthcheck_*.json
+index.html
